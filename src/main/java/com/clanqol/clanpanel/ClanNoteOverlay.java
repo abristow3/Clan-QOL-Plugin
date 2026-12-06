@@ -7,6 +7,8 @@ import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.Rectangle;
 import java.awt.image.BufferedImage;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import javax.inject.Inject;
@@ -43,14 +45,24 @@ public class ClanNoteOverlay extends Overlay
     private static final int TIME_TEXT_X = 116;
     private static final float TIME_FONT_SIZE = 14f;
     private static final int ROW_HEIGHT = 15;
-	private final Client client;
-	private final ClanQolConfig config;
-	private final ConfigManager configManager;
-	private final TooltipManager tooltipManager;
+
+    private final Client client;
+    private final ClanQolConfig config;
+    private final ConfigManager configManager;
+    private final TooltipManager tooltipManager;
     private final ClanDisplayModeState displayModeState;
 
-	private BufferedImage noteIcon;
-	private int lastLoggedTick = -1;
+    private BufferedImage noteIcon;
+
+    private List<ClanNoteRow> rows = Collections.emptyList();
+    private volatile boolean stale = true;
+    private Widget lastFirstChild;
+    private Widget lastLastChild;
+    private int lastChildCount = -1;
+
+    // deriveFont makes a new Font each call, so keep the last one
+    private Font timeFontBase;
+    private Font timeFont;
 
 	@Inject
 	private ClanNoteOverlay(Client client, ClanQolConfig config, ConfigManager configManager,
@@ -76,12 +88,24 @@ public class ClanNoteOverlay extends Overlay
 		}
 	}
 
+    // call when notes/flags/timezones or the clan member list may have changed.
+    // the rebuild itself happens on the next render, on the client thread
+    public void invalidate()
+    {
+        stale = true;
+    }
+
 	@Override
 	public Dimension render(Graphics2D graphics)
 	{
+        if (!config.enabled())
+        {
+            return null;
+        }
+
 		ClanChannel clanChannel = client.getClanChannel();
 		Widget playerList = client.getWidget(InterfaceID.ClansSidepanel.PLAYERLIST);
-		if (clanChannel == null || playerList == null)
+		if (clanChannel == null || playerList == null || playerList.isHidden())
 		{
 			return null;
 		}
@@ -92,8 +116,19 @@ public class ClanNoteOverlay extends Overlay
 			return null;
 		}
 
-		Map<String, ClanChannelMember> membersByName = ClanPlayerListRows.mapMembersByName(clanChannel);
-		Map<Integer, List<Widget>> rowsByIndex = ClanPlayerListRows.groupByRow(children);
+        if (stale || children.length != lastChildCount || children[0] != lastFirstChild || children[children.length - 1] != lastLastChild)
+        {
+            rows = buildRows(clanChannel, children);
+            lastFirstChild = children[0];
+            lastLastChild = children[children.length - 1];
+            lastChildCount = children.length;
+            stale = false;
+        }
+
+        if (rows.isEmpty())
+        {
+            return null;
+        }
 
 		Point playerListCanvasLocation = playerList.getCanvasLocation();
 		Rectangle playerListBounds = playerList.getBounds();
@@ -107,28 +142,18 @@ public class ClanNoteOverlay extends Overlay
             graphics.setClip(playerListBounds);
         }
 
-		for (Map.Entry<Integer, List<Widget>> entry : rowsByIndex.entrySet())
-		{
-			List<Widget> rowWidgets = entry.getValue();
-			ClanChannelMember member = ClanPlayerListRows.findMember(rowWidgets, membersByName);
-			if (member == null)
-			{
-				continue;
-			}
-
-			String displayName = Text.toJagexName(Text.removeTags(member.getName()));
-			String note = configManager.getConfiguration(ClanQolConfig.CONFIG_GROUP, "note_" + displayName);
-            String flagCode = configManager.getConfiguration(ClanQolConfig.CONFIG_GROUP, "flag_" + displayName);
-            String timezoneId = configManager.getConfiguration(ClanQolConfig.CONFIG_GROUP, "timezone_" + displayName);
-            BufferedImage flagImage = !showTimezones && flagCode != null ? ClanCountryFlags.getFlag(flagCode) : null;
-            String timeText = showTimezones && timezoneId != null ? ClanTimezones.currentTime(timezoneId) : null;
+        for (ClanNoteRow row : rows)
+        {
+            String note = row.note;
+            BufferedImage flagImage = !showTimezones ? row.flagImage : null;
+            String timeText = showTimezones && row.timezoneId != null ? ClanTimezones.currentTime(row.timezoneId) : null;
 
             if (note == null && flagImage == null && timeText == null)
             {
                 continue;
             }
 
-            Point anchorCanvasLocation = rowWidgets.get(0).getCanvasLocation();
+            Point anchorCanvasLocation = row.widgets.get(0).getCanvasLocation();
 
             if (anchorCanvasLocation != null && playerListCanvasLocation != null)
             {
@@ -153,7 +178,7 @@ public class ClanNoteOverlay extends Overlay
                 if (timeText != null && config.showTimezoneText())
                 {
                     Font originalFont = graphics.getFont();
-                    Font timeFont = originalFont.deriveFont(TIME_FONT_SIZE);
+                    Font timeFont = timeFontFor(originalFont);
                     graphics.setFont(timeFont);
 
                     FontMetrics metrics = graphics.getFontMetrics(timeFont);
@@ -167,9 +192,9 @@ public class ClanNoteOverlay extends Overlay
                 }
             }
 
-			if (!menuOpen && config.showNoteTooltip() && ClanPlayerListRows.isRowAtPoint(rowWidgets, mouse))
+			if (!menuOpen && config.showNoteTooltip() && ClanPlayerListRows.isRowAtPoint(row.widgets, mouse))
             {
-                String prefix = showTimezones ? timeText : flagCode;
+                String prefix = showTimezones ? timeText : row.flagCode;
                 String tooltipText = prefix != null && note != null
                         ? prefix + " - " + note
                         : prefix != null ? prefix : note;
@@ -184,4 +209,46 @@ public class ClanNoteOverlay extends Overlay
 
 		return null;
 	}
+
+    // matches rows to members and looks up their note/flag/timezone. only rows
+    // with at least one of those are kept, so most members cost nothing per frame
+    private List<ClanNoteRow> buildRows(ClanChannel clanChannel, Widget[] children)
+    {
+        Map<String, ClanChannelMember> membersByName = ClanPlayerListRows.mapMembersByName(clanChannel);
+        Map<Integer, List<Widget>> rowsByIndex = ClanPlayerListRows.groupByRow(children);
+
+        List<ClanNoteRow> result = new ArrayList<>();
+        for (List<Widget> rowWidgets : rowsByIndex.values())
+        {
+            ClanChannelMember member = ClanPlayerListRows.findMember(rowWidgets, membersByName);
+            if (member == null)
+            {
+                continue;
+            }
+
+            String displayName = Text.toJagexName(Text.removeTags(member.getName()));
+            String note = configManager.getConfiguration(ClanQolConfig.CONFIG_GROUP, "note_" + displayName);
+            String flagCode = configManager.getConfiguration(ClanQolConfig.CONFIG_GROUP, "flag_" + displayName);
+            String timezoneId = configManager.getConfiguration(ClanQolConfig.CONFIG_GROUP, "timezone_" + displayName);
+            BufferedImage flagImage = flagCode != null ? ClanCountryFlags.getFlag(flagCode) : null;
+
+            if (note == null && flagImage == null && timezoneId == null)
+            {
+                continue;
+            }
+
+            result.add(new ClanNoteRow(rowWidgets, note, flagCode, flagImage, timezoneId));
+        }
+        return result;
+    }
+
+    private Font timeFontFor(Font base)
+    {
+        if (timeFont == null || !base.equals(timeFontBase))
+        {
+            timeFontBase = base;
+            timeFont = base.deriveFont(TIME_FONT_SIZE);
+        }
+        return timeFont;
+    }
 }

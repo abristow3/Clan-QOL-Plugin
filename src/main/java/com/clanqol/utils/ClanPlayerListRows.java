@@ -16,6 +16,9 @@ import net.runelite.client.util.Text;
 public final class ClanPlayerListRows
 {
 	private static final int ROW_HEIGHT = 15;
+    private static final int NORMALIZE_CACHE_LIMIT = 4096;
+    private static final Map<String, String> NORMALIZE_CACHE = new HashMap<>();
+
 
 	public ClanPlayerListRows()
 	{
@@ -85,6 +88,20 @@ public final class ClanPlayerListRows
 
 	static String normalize(String name)
 	{
-		return name == null ? "" : Text.toJagexName(Text.removeTags(name)).toLowerCase();
-	}
+        if (name == null)
+        {
+            return "";
+        }
+
+        String cached = NORMALIZE_CACHE.get(name);
+        if (cached == null)
+        {
+            if (NORMALIZE_CACHE.size() >= NORMALIZE_CACHE_LIMIT)
+            {
+                NORMALIZE_CACHE.clear();
+            }
+            cached = Text.toJagexName(Text.removeTags(name)).toLowerCase();
+            NORMALIZE_CACHE.put(name, cached);
+        }
+        return cached;	}
 }

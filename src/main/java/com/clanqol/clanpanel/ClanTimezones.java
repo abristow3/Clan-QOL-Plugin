@@ -7,6 +7,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 // validates/normalizes timezone input and formats the current time for a stored zone id
 public final class ClanTimezones
@@ -14,6 +15,21 @@ public final class ClanTimezones
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
     private static final Map<String, String> IANA_IDS_LOWER = buildIanaIndex();
     private static final Map<String, String> SHORT_CODES = buildShortCodes();
+
+    // the shown time only changing once a minute, so keep each zone's text until then
+    private static final Map<String, CachedTime> TIME_CACHE = new ConcurrentHashMap<>();
+
+    private static final class CachedTime
+    {
+        final long minute;
+        final String text;
+
+        CachedTime(long minute, String text)
+        {
+            this.minute = minute;
+            this.text = text;
+        }
+    }
 
     private ClanTimezones()
     {
@@ -67,17 +83,26 @@ public final class ClanTimezones
         return normalize(input) != null;
     }
 
-    // formats the current time for zone id like "14:32"
     static String currentTime(String zoneId)
     {
+        long minute = System.currentTimeMillis() / 60_000;
+        CachedTime cached = TIME_CACHE.get(zoneId);
+        if (cached != null && cached.minute == minute)
+        {
+            return cached.text;
+        }
+
+        String text;
         try
         {
-            return ZonedDateTime.now(ZoneId.of(zoneId)).format(TIME_FORMAT);
+            text = ZonedDateTime.now(ZoneId.of(zoneId)).format(TIME_FORMAT);
         }
         catch (DateTimeException e)
         {
-            return null;
+            text = null;
         }
+        TIME_CACHE.put(zoneId, new CachedTime(minute, text));
+        return text;
     }
 
     // only uppercases the UTC/GMT/Z

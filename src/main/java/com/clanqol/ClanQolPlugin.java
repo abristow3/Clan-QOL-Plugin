@@ -269,6 +269,9 @@ public class ClanQolPlugin extends Plugin
             return;
         }
 
+        // notes, flags and timezones are stored in this group
+        clanNoteOverlay.invalidate();
+
         if ("hideSidePanelButton".equals(event.getKey()))
         {
             updateNavButton();
@@ -310,6 +313,9 @@ public class ClanQolPlugin extends Plugin
 		}
 		clanRankPrefixer.onGameTick(event);
 		clanPlayerListSorter.onGameTick();
+
+        // rematching rows once a tick in case names changed without the list being rebuilt
+        clanNoteOverlay.invalidate();
 
 		if (!config.hideClanMemberSortButtons()) {
 			worldSortButton.onGameTick();
